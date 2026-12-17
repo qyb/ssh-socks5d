@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 
 import pytest
 
 from ssh_socks5d import mux, obfs_proto
+from ssh_socks5d import relay as relay_mod
 
 
 async def _make_ws_pair():
@@ -207,3 +209,108 @@ async def test_client_handshake_timeout_when_server_silent():
         ws_c.close()
         ws_s.close()
         await asyncio.gather(ws_c.wait_closed(), ws_s.wait_closed())
+
+
+def _pump_tasks() -> list[asyncio.Task]:
+    return [
+        t
+        for t in asyncio.all_tasks()
+        if getattr(t.get_coro(), "__name__", "") == "_pump"
+    ]
+
+
+def _assert_no_unretrieved(pump_tasks: list[asyncio.Task]) -> None:
+    # 注意: 必须先读 _log_traceback 再调 task.exception(), 后者本身就会取回异常并清掉标志。
+    for t in pump_tasks:
+        if t.done() and not t.cancelled():
+            leaked = getattr(t, "_log_traceback", False)
+            exc = t.exception()
+            assert not (leaked and exc is not None), (
+                f"{t.get_coro()} 的异常未被取回, 将触发 never retrieved 告警"
+            )
+
+
+@pytest.mark.asyncio
+async def test_relay_on_mux_abort_raises_and_retrieves_all_exceptions(caplog):
+    """会话中止时在途 relay 必须上抛异常, 且两个方向的异常都被取回."""
+    caplog.set_level(logging.ERROR, logger="asyncio")
+    # 小窗口使发送方向挂起在 drain() 上, abort 时两方向均可带异常结束
+    cli_mux, srv_mux, target_srv, _ = await _make_mux_pair(initial_window=1024)
+    sock_a, sock_b = socket.socketpair()
+    local_r, local_w = await asyncio.open_connection(sock=sock_a)
+    try:
+        r, w = await cli_mux.open_connection("echo.example", 80)
+        relay_task = asyncio.ensure_future(
+            relay_mod.relay(local_r, local_w, r, w)
+        )
+        # 超过 1024 窗口, 使 relay 发送方向阻塞在 writer.drain() 的窗口等待
+        local_w.write(b"X" * 4096)
+        await local_w.drain()
+        await asyncio.sleep(0.05)
+        pumps = _pump_tasks()
+
+        # 服务端踢掉会话 -> 客户端 mux 断开 -> relay 两个方向同时带异常结束
+        srv_mux.abort()
+        await asyncio.sleep(0.1)
+        with pytest.raises(ConnectionResetError):
+            await asyncio.wait_for(relay_task, timeout=2.0)
+
+        _assert_no_unretrieved(pumps)
+        assert not any(
+            "Task exception was never retrieved" in rec.getMessage()
+            for rec in caplog.records
+        )
+    finally:
+        cli_mux.close()
+        srv_mux.close()
+        await asyncio.gather(cli_mux.wait_closed(), srv_mux.wait_closed())
+        target_srv.close()
+        await target_srv.wait_closed()
+        local_w.close()
+        sock_b.close()
+
+
+class _FakeWriter:
+    """满足 _pump 所需接口的最小 writer, drain/write 直接返回."""
+
+    def write(self, data):
+        pass
+
+    async def drain(self):
+        pass
+
+    def write_eof(self):
+        pass
+
+    def close(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_relay_cancel_before_wait_wakes_retrieves_child_exceptions():
+    """复现线上重建窗口: wait 醒来之前 relay 被取消.
+
+    在同一事件循环轮内先给两个方向注入异常(子任务恢复入队), 再取消 relay:
+    子任务随后恢复并带异常完成, 但 asyncio.wait 的回调因 waiter 已取消而
+    短路, 异常只能由 relay 的 finally 兜底取回 —— 否则 GC 时打出
+    "Task exception was never retrieved".
+    """
+    src_a = asyncio.StreamReader()
+    src_b = asyncio.StreamReader()
+    relay_task = asyncio.ensure_future(
+        relay_mod.relay(src_a, _FakeWriter(), src_b, _FakeWriter())
+    )
+    await asyncio.sleep(0.02)  # relay 挂到 asyncio.wait, 两个 _pump 创建并挂起
+    pumps = _pump_tasks()
+    assert len(pumps) == 2
+
+    err = ConnectionResetError("mux session closed")
+    src_a.set_exception(err)
+    src_b.set_exception(err)
+    relay_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(relay_task, timeout=2.0)
+    await asyncio.sleep(0.05)
+
+    _assert_no_unretrieved(pumps)

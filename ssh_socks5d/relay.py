@@ -45,27 +45,26 @@ async def relay(
     """双向复制，直至两个方向都结束。异常时关闭两端并向上抛出。"""
     a2b = asyncio.ensure_future(_pump(socks_reader, chan_writer))
     b2a = asyncio.ensure_future(_pump(chan_reader, socks_writer))
-    tasks = {a2b, b2a}
+    tasks = (a2b, b2a)
+    first_exc: BaseException | None = None
     try:
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-        if pending:
-            # 某个方向异常或被取消：停止另一方向并关闭两端。
-            for task in pending:
-                task.cancel()
-            await asyncio.wait(pending, timeout=1.0)
-            # 重新抛出首个异常，便于上层区分通道断开原因。
-            for task in done:
-                if not task.cancelled() and task.exception() is not None:
-                    raise task.exception()  # type: ignore[misc]
-        else:
-            # 两个方向都正常结束（半关闭已传递）。
-            pass
-        for task in done:
-            if not task.cancelled() and task.exception() is not None:
-                raise task.exception()  # type: ignore[misc]
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
     finally:
-        for task in (a2b, b2a):
+        # 无论本协程是正常结束、异常结束还是被外部取消（重建路径），
+        # 都必须停掉另一方向并取回两个方向的任务异常，
+        # 否则已带异常结束的 _pump 会触发 "never retrieved" 告警。
+        for task in tasks:
             if not task.done():
                 task.cancel()
+        await asyncio.wait(tasks, timeout=1.0)
+        for task in tasks:
+            if task.cancelled() or not task.done():
+                continue
+            exc = task.exception()
+            if exc is not None and first_exc is None:
+                first_exc = exc
         close_writer(socks_writer)
         close_writer(chan_writer)
+    if first_exc is not None:
+        # 重新抛出首个异常，便于上层区分通道断开原因。
+        raise first_exc

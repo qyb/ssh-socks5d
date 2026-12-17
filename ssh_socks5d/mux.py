@@ -496,9 +496,8 @@ class MuxSession:
         entry = self._streams.get(stream_id)
         if entry is None:
             return
-        err = ConnectionResetError("remote reset stream")
-        entry.reader.feed_error(err)
-        entry.writer.abort_with(err)
+        entry.reader.feed_error(ConnectionResetError("remote reset stream"))
+        entry.writer.abort_with(ConnectionResetError("remote reset stream"))
         self._drop_stream(stream_id)
 
     def _handle_open_frame(self, stream_id: int, payload: bytes) -> None:
@@ -605,18 +604,19 @@ class MuxSession:
             fut.set_exception(MuxOpenError(err_rep, f"remote probe failed ({err_rep})"))
 
     def _fail_all(self) -> None:
-        err = ConnectionResetError("mux session closed")
+        # 每个消费点独立异常实例: 共享同一对象会让多方 raise 在其上叠加
+        # 交叉的 traceback, 且未被取回的任务会触发 never retrieved 告警。
         for fut in list(self._pending_opens.values()):
             if not fut.done():
-                fut.set_exception(err)
+                fut.set_exception(ConnectionResetError("mux session closed"))
         self._pending_opens.clear()
         for fut in list(self._pending_probes.values()):
             if not fut.done():
-                fut.set_exception(err)
+                fut.set_exception(ConnectionResetError("mux session closed"))
         self._pending_probes.clear()
         for entry in list(self._streams.values()):
-            entry.reader.feed_error(err)
-            entry.writer.abort_with(err)
+            entry.reader.feed_error(ConnectionResetError("mux session closed"))
+            entry.writer.abort_with(ConnectionResetError("mux session closed"))
             if entry.relay_task is not None and not entry.relay_task.done():
                 entry.relay_task.cancel()
         self._streams.clear()
