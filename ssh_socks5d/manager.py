@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 import asyncssh
 
+from . import mux, obfs_proto
 from . import relay as relay_mod
 from . import socks5
 from .ssh_config import SSHSettings
@@ -88,7 +89,7 @@ class ConnectionManager:
 
     def __init__(
         self,
-        settings: SSHSettings,
+        settings: SSHSettings | obfs_proto.ObfsClientConfig,
         auth_options,
         probes: list[ProbeTarget],
         timings: Timings | None = None,
@@ -338,7 +339,12 @@ class ConnectionManager:
                 self.note_business_timeout(conn_id)
                 await socks5.send_reply(writer, exc.reply)
                 return
-            except (OSError, asyncssh.Error) as exc:
+            except (
+                OSError,
+                asyncssh.Error,
+                mux.MuxError,
+                obfs_proto.ObfsProtoError,
+            ) as exc:
                 logger.info("建连失败: %s", type(exc).__name__)
                 await socks5.send_reply(
                     writer, self._reply_from_channel_error(exc)
@@ -355,8 +361,10 @@ class ConnectionManager:
             relay_mod.close_writer(writer)
 
     @staticmethod
-    def _reply_from_channel_error(exc: asyncssh.Error) -> int:
-        """把远端通道打开失败映射为可确定的 SOCKS5 错误码。"""
+    def _reply_from_channel_error(exc: Exception) -> int:
+        """把远端通道打开失败映射为可确定的 SOCKS5 错误码."""
+        if isinstance(exc, mux.MuxOpenError):
+            return exc.reply
         if isinstance(exc, asyncssh.ChannelOpenError):
             if exc.code == 1:  # administratively prohibited
                 return socks5.REP_NOT_ALLOWED
@@ -377,6 +385,19 @@ class ConnectionManager:
             self._run_probe(target, index, started)
         )
 
+    async def _probe_once(self, conn, target: ProbeTarget) -> None:
+        if hasattr(conn, "probe"):
+            await asyncio.wait_for(
+                conn.probe(target.host, target.port),
+                self._t.probe_timeout,
+            )
+            return
+        reader, writer = await asyncio.wait_for(
+            conn.open_connection(target.host, target.port, encoding=None),
+            self._t.probe_timeout,
+        )
+        writer.close()  # 成功后立即关闭，不发送应用数据
+
     async def _run_probe(
         self, target: ProbeTarget, index: int, started: float
     ) -> None:
@@ -384,19 +405,22 @@ class ConnectionManager:
         ok = False
         failure = "timeout"
         try:
-            reader, writer = await asyncio.wait_for(
-                conn.open_connection(target.host, target.port, encoding=None),
-                self._t.probe_timeout,
-            )
-            writer.close()  # 成功后立即关闭，不发送应用数据
+            await self._probe_once(conn, target)
             ok = True
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
             pass
+        except mux.MuxOpenError as exc:
+            failure = f"probe failed ({exc.reply})"
         except asyncssh.ChannelOpenError as exc:
             failure = f"channel open refused ({exc.code})"
-        except (OSError, asyncssh.Error) as exc:
+        except (
+            OSError,
+            asyncssh.Error,
+            mux.MuxError,
+            obfs_proto.ObfsProtoError,
+        ) as exc:
             failure = type(exc).__name__
         elapsed = self._clock() - started
         self._on_probe_result(conn_id, index, ok, failure, started, elapsed)
@@ -560,7 +584,12 @@ class ConnectionManager:
                 continue
             except _FATAL_AUTH_ERRORS as exc:
                 raise FatalError(str(exc) or type(exc).__name__) from exc
-            except (OSError, asyncssh.Error) as exc:
+            except (
+                OSError,
+                asyncssh.Error,
+                mux.MuxError,
+                obfs_proto.ObfsProtoError,
+            ) as exc:
                 await self._login_backoff(type(exc).__name__, exc)
                 continue
             self._login_success_at = self._clock()
@@ -568,6 +597,8 @@ class ConnectionManager:
 
     async def _default_connect(self):
         settings = self._settings
+        if isinstance(settings, obfs_proto.ObfsClientConfig):
+            return await mux.connect_obfs_session(settings)
         kwargs: dict = {}
         if settings.keepalive_interval is not None:
             kwargs["keepalive_interval"] = settings.keepalive_interval
@@ -598,6 +629,10 @@ class ConnectionManager:
         backoffs = self._t.login_backoffs
         delay = backoffs[min(self._login_backoff_index, len(backoffs) - 1)]
         self._login_backoff_index += 1
+        # 补充异常详情以便排查配置问题, 例如 PSK 不匹配回落为 "HTTP upgrade rejected (status=200)".
+        detail = str(exc).strip()
+        if detail and detail != reason:
+            reason = f"{reason}: {detail}"
         logger.warning("登录失败 (%s)，%.0f 秒后重试", reason, delay)
         await self._sleep_stop(delay)
         if self._stopped:
@@ -641,11 +676,7 @@ class ConnectionManager:
         self._probe_index += 1
         started = self._clock()
         try:
-            reader, writer = await asyncio.wait_for(
-                conn.open_connection(target.host, target.port, encoding=None),
-                self._t.probe_timeout,
-            )
-            writer.close()
+            await self._probe_once(conn, target)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001

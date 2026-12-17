@@ -14,10 +14,11 @@ import asyncio
 import logging
 import signal
 import sys
+from urllib.parse import urlsplit
 
 import asyncssh
 
-from . import credentials
+from . import credentials, obfs_proto
 from .manager import ConnectionManager, FatalError, ProbeTarget
 from .ssh_config import ConfigError, load_config
 
@@ -62,7 +63,17 @@ def build_parser() -> argparse.ArgumentParser:
         prog="ssh-socks5d",
         description="通过一条可自愈的 SSH 连接提供本地 SOCKS5 代理",
     )
-    parser.add_argument("alias", help="~/.ssh/config 中的主机别名")
+    parser.add_argument(
+        "alias",
+        nargs="?",
+        help="~/.ssh/config 中的主机别名 (--transport ssh 时必传)",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("ssh", "http-obfs"),
+        default="ssh",
+        help="隧道传输模式, 默认 ssh",
+    )
     parser.add_argument(
         "--probe",
         action="append",
@@ -86,9 +97,67 @@ def build_parser() -> argparse.ArgumentParser:
         "--config", help="指定 SSH 配置文件路径，默认 ~/.ssh/config",
     )
     parser.add_argument(
+        "--server", help="http-obfs 服务端 URL, 如 http://example.com:80/api/v1/stream",
+    )
+    parser.add_argument(
+        "--psk-file", help="http-obfs 32 字节预共享密钥文件路径",
+    )
+    parser.add_argument(
+        "--ws-path", help="覆盖 --server 中的 WebSocket 升级路径",
+    )
+    parser.add_argument(
+        "--host-header", help="覆盖 HTTP Host 请求头",
+    )
+    parser.add_argument(
+        "--user-agent",
+        default=obfs_proto.DEFAULT_USER_AGENT,
+        help="HTTP User-Agent 请求头伪装值",
+    )
+    parser.add_argument(
+        "--cookie-name",
+        default=obfs_proto.DEFAULT_COOKIE_NAME,
+        help="鉴权令牌携带的 Cookie 名称",
+    )
+    parser.add_argument(
         "-v", "--verbose", action="store_true", help="输出更详细日志",
     )
     return parser
+
+
+def validate_args(parser: argparse.ArgumentParser, args) -> None:
+    if args.transport == "ssh":
+        if not args.alias:
+            parser.error("ssh 模式必须提供主机别名 alias")
+        return
+    if args.alias:
+        parser.error("http-obfs 模式不使用位置参数 alias")
+    if not args.server:
+        parser.error("http-obfs 模式必须提供 --server")
+    if not args.psk_file:
+        parser.error("http-obfs 模式必须提供 --psk-file")
+
+
+def build_obfs_config(args) -> obfs_proto.ObfsClientConfig:
+    parts = urlsplit(args.server)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ConfigError(f"无效的 --server URL: {args.server!r}")
+    use_tls = parts.scheme == "https"
+    port = parts.port if parts.port is not None else (443 if use_tls else 80)
+    ws_path = args.ws_path or parts.path or "/api/v1/stream"
+    if not ws_path.startswith("/"):
+        ws_path = "/" + ws_path
+    host_header = args.host_header or parts.netloc
+    psk = obfs_proto.load_psk(args.psk_file)
+    return obfs_proto.ObfsClientConfig(
+        connect_host=parts.hostname,
+        connect_port=port,
+        ws_path=ws_path,
+        host_header=host_header,
+        psk=psk,
+        use_tls=use_tls,
+        cookie_name=args.cookie_name,
+        user_agent=args.user_agent,
+    )
 
 
 def apply_overrides(settings, args) -> None:
@@ -107,20 +176,27 @@ def apply_overrides(settings, args) -> None:
 
 
 async def amain(args) -> int:
-    settings = load_config(args.alias, args.config)
-    apply_overrides(settings, args)
-    logger.info(
-        "目标 %s@%s:%d (conn 编号从 1 开始)",
-        settings.user, settings.hostname, settings.port,
-    )
-
-    try:
-        auth = await credentials.prepare(
-            settings.identity_files, settings.certificate_files
+    if args.transport == "http-obfs":
+        settings = build_obfs_config(args)
+        auth = None
+        logger.info(
+            "目标 http-obfs %s:%d%s (conn 编号从 1 开始)",
+            settings.connect_host, settings.connect_port, settings.ws_path,
         )
-    except credentials.CredentialsError as exc:
-        logger.error("认证准备失败: %s", exc)
-        return 2
+    else:
+        settings = load_config(args.alias, args.config)
+        apply_overrides(settings, args)
+        logger.info(
+            "目标 %s@%s:%d (conn 编号从 1 开始)",
+            settings.user, settings.hostname, settings.port,
+        )
+        try:
+            auth = await credentials.prepare(
+                settings.identity_files, settings.certificate_files
+            )
+        except credentials.CredentialsError as exc:
+            logger.error("认证准备失败: %s", exc)
+            return 2
 
     manager = ConnectionManager(settings, auth, args.probe)
 
@@ -166,14 +242,16 @@ def main(argv=None) -> int:
     )
     # asyncssh 内部日志含转发目标与连接细节，默认关闭以免泄露业务目标。
     logging.getLogger("asyncssh").setLevel(logging.WARNING)
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    validate_args(parser, args)
     if args.verbose:
         logging.getLogger("ssh_socks5d").setLevel(logging.DEBUG)
     try:
         return asyncio.run(amain(args))
     except KeyboardInterrupt:
         return 0
-    except ConfigError as exc:
+    except (ConfigError, obfs_proto.ObfsProtoError) as exc:
         logging.getLogger("ssh_socks5d").error("配置错误: %s", exc)
         return 2
 
