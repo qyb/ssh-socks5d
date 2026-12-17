@@ -8,7 +8,7 @@
 
 ```sh
 # 服务端: 挂在 Nginx 后 (监听回环端口) 并以本地目录作为伪装站点
-ssh-obfs-server --listen 127.0.0.1:8080 --psk-file /etc/ssh-obfs/psk --ws-path /api/v1/stream --decoy-dir /var/www/decoy
+http-obfs-server --listen 127.0.0.1:8080 --psk-file /etc/ssh-obfs/psk --ws-path /api/v1/stream --decoy-dir /var/www/decoy
 
 # 客户端: 通过 HTTP 混淆隧道连接远端 (本地仍监听 127.0.0.1:1080)
 ssh-socks5d --transport http-obfs --server http://example.com:80/api/v1/stream --psk-file ~/.config/ssh-obfs/psk --probe probe.example.org:443
@@ -39,7 +39,7 @@ ssh-socks5d --transport http-obfs --server http://example.com:80/api/v1/stream -
                                          [可选 Nginx 反向代理]
                                                    │
                                                    ▼
-                                            ssh-obfs-server
+                                            http-obfs-server
                                          ├── 未鉴权/普通请求 ──> 静态伪装站 / 诱饵上游
                                          └── 鉴权通过隧道    ──> 远端 DNS 解析 + 出站 TCP
 ```
@@ -212,10 +212,10 @@ WebSocket 升级完成后, 底层不再存在明文 SSH 加密层, 协议本身�
 
 - `ssh_socks5d/obfs_proto.py` (新增): 动态鉴权令牌编解码与去重缓存, `HKDF` 密钥派生, `ChaCha20Poly1305` 帧加解密与随机填充, RFC 6455 帧与 HTTP/1.1 握手读写工具.
 - `ssh_socks5d/mux.py` (新增): `MuxSession`, `MuxStreamReader`, `MuxStreamWriter` 多路复用与子流级窗口流控实现.
-- `ssh_socks5d/obfs_server.py` (新增): 服务端主循环, HTTP 伪装回落 (`--decoy-dir` / `--decoy-upstream`), WebSocket 升级与出站转发, 注册 `ssh-obfs-server` 入口.
+- `ssh_socks5d/obfs_server.py` (新增): 服务端主循环, HTTP 伪装回落 (`--decoy-dir` / `--decoy-upstream`), WebSocket 升级与出站转发, 注册 `http-obfs-server` 入口.
 - `ssh_socks5d/manager.py` (修改): 抽象 `TunnelBackend` / `TunnelSession`, 将现有 `AsyncSSH` 封装为 `SSHBackend`, 新增 `ObfsHTTPBackend`.
 - `ssh_socks5d/cli.py` (修改): 支持 `--transport ssh|http-obfs` 及混淆隧道参数, 保持现有 `ssh-socks5d <alias> --probe ...` 完全向后兼容.
-- `pyproject.toml` (修改): 在 `[project.scripts]` 中补充 `ssh-obfs-server = "ssh_socks5d.obfs_server:main"`.
+- `pyproject.toml` (修改): 在 `[project.scripts]` 中补充 `http-obfs-server = "ssh_socks5d.obfs_server:main"`.
 
 ### 可观测性与验收
 

@@ -12,7 +12,7 @@ dependencies = ["asyncssh>=2.14"]
 
 [project.scripts]
 ssh-socks5d = "ssh_socks5d.cli:main"
-ssh-obfs-server = "ssh_socks5d.obfs_server:main"
+http-obfs-server = "ssh_socks5d.obfs_server:main"
 
 [tool.setuptools.packages.find]
 include = ["ssh_socks5d*"]

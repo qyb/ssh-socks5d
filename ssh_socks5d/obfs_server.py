@@ -130,7 +130,7 @@ class ObfsServer:
         sock = self._server.sockets[0]
         self._port = sock.getsockname()[1]
         logger.info(
-            "ssh-obfs-server 监听 %s:%d (ws_path=%s)",
+            "http-obfs-server 监听 %s:%d (ws_path=%s)",
             self._cfg.listen_host,
             self._port,
             self._cfg.ws_path,
@@ -460,7 +460,7 @@ class ObfsServer:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="ssh-obfs-server",
+        prog="http-obfs-server",
         description="HTTP 伪装与多路复用混淆代理服务端",
     )
     parser.add_argument(
