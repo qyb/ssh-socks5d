@@ -16,13 +16,13 @@ FAST_TIMINGS = Timings(
     probe_timeout=0.2,
     probe_interval=0.2,
     recheck_step=0.06,
-    rebuild_threshold=3,
     close_grace=0.2,
     queue_capacity=8,
     queue_wait=3.0,
     login_backoffs=(0.05,),
     stable_reset=60.0,
-    rebuild_intervals=(0.1,),
+    retire_failure_threshold=3,
+    retire_check_interval=0.05,
 )
 
 

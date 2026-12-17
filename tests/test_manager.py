@@ -1,7 +1,7 @@
 """连接管理器状态机的单元测试。
 
-用假连接与缩短的时序参数驱动真实调度循环，覆盖探测、可疑、
-重建、降级与排队的关键路径。
+用假连接与缩短的时序参数驱动真实调度循环，覆盖探测、降级切换、
+退役池检查、腾位与排队的关键路径。
 """
 
 import asyncio
@@ -24,13 +24,14 @@ FAST = Timings(
     probe_timeout=0.1,
     probe_interval=0.2,
     recheck_step=0.06,
-    rebuild_threshold=3,
     close_grace=0.05,
     queue_capacity=4,
     queue_wait=0.5,
     login_backoffs=(0.05, 0.05, 0.05),
     stable_reset=60.0,
-    rebuild_intervals=(0.15, 0.15, 0.15),
+    max_tunnels=5,
+    retire_failure_threshold=3,
+    retire_check_interval=0.05,
 )
 
 SETTINGS = SSHSettings(hostname="host.example.org", user="tester", port=22)
@@ -161,23 +162,8 @@ async def test_verify_failure_enters_degraded():
     conn_id = manager._conn_id
     conn, got_id = await manager.acquire(asyncio.StreamReader(), asyncio.get_running_loop().time() + 0.1)
     assert got_id == conn_id
-    run_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await run_task
-
-
-@pytest.mark.asyncio
-async def test_probe_failure_then_success_recovers():
-    factory = ConnFactory(["ok"])
-    manager = make_manager(factory)
-    run_task = asyncio.create_task(manager.run())
-    await wait_until(lambda: manager.state == "NORMAL")
-    # 让探测通道挂起 → 第一次探测失败进入可疑
-    factory.conns[0].mode = "hang"
-    await wait_until(lambda: manager.state == "SUSPECT")
-    assert manager._failure_count == 1
-    # 恢复探测目标 → 复查成功 → 回到正常
-    factory.conns[0].mode = "ok"
+    # 业务通道成功 → 恢复 NORMAL
+    manager.note_channel_success(conn_id)
     await wait_until(lambda: manager.state == "NORMAL")
     assert manager._failure_count == 0
     run_task.cancel()
@@ -186,7 +172,8 @@ async def test_probe_failure_then_success_recovers():
 
 
 @pytest.mark.asyncio
-async def test_three_failures_trigger_rebuild():
+async def test_single_probe_failure_promotes_new_tunnel_and_retires_old():
+    """探测失败一次即切换: 新隧道接管, 旧隧道入池继续服务."""
     factory = ConnFactory(["ok", "ok"])
     manager = make_manager(factory)
     run_task = asyncio.create_task(manager.run())
@@ -196,8 +183,22 @@ async def test_three_failures_trigger_rebuild():
     await wait_until(lambda: manager.state == "NORMAL", timeout=3.0)
     assert manager._conn_id == 2
     assert manager._rebuild_total == 1
-    # 旧连接应被关闭
-    assert factory.conns[0].close_called
+    # 旧隧道未被关闭, 进入退役池
+    assert not factory.conns[0].close_called
+    assert 1 in manager._retiring
+
+    # 退役隧道检查恢复成功 → 计数清零, 继续保留
+    factory.conns[0].mode = "ok"
+    await asyncio.sleep(0.2)
+    assert manager._retiring[1].fails == 0
+    assert not factory.conns[0].close_called
+
+    # 退役隧道连续三次检查失败 → 才被真正关闭
+    factory.conns[0].mode = "refuse"
+    await wait_until(
+        lambda: factory.conns[0].close_called, timeout=2.0
+    )
+    assert 1 not in manager._retiring
     run_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run_task
@@ -214,26 +215,72 @@ async def test_disconnect_triggers_immediate_rebuild():
     await wait_until(lambda: manager.state == "NORMAL")
     assert manager._conn_id == 2
     assert manager._rebuild_total == 1
+    # 断开的连接无法保留, 不进入退役池
+    assert 1 not in manager._retiring
     run_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run_task
 
 
 @pytest.mark.asyncio
-async def test_business_success_clears_suspect():
-    factory = ConnFactory(["ok"])
+async def test_retiring_tunnel_closes_when_business_ends():
+    """退役隧道在途业务全部结束后立即主动关闭，不等三连败检查."""
+    factory = ConnFactory(["ok", "ok"])
     manager = make_manager(factory)
     run_task = asyncio.create_task(manager.run())
     await wait_until(lambda: manager.state == "NORMAL")
+
+    # 在主隧道上挂两条不会自行结束的转发会话
+    def suspended_pair():
+        return asyncio.StreamReader(), FakeWriter()
+
+    sr1, sw1 = suspended_pair()
+    cr1, cw1 = suspended_pair()
+    sr2, sw2 = suspended_pair()
+    cr2, cw2 = suspended_pair()
+    manager.spawn_relay(1, sr1, sw1, cr1, cw1)
+    manager.spawn_relay(1, sr2, sw2, cr2, cw2)
+
+    # 主隧道探测失败 → 降级入池, 新隧道接管; 业务仍挂在旧隧道上
     factory.conns[0].mode = "hang"
-    await wait_until(lambda: manager.state == "SUSPECT")
-    # 业务通道成功 → 立即清零恢复正常
-    manager.note_channel_success(manager._conn_id)
-    assert manager.state == "NORMAL"
-    assert manager._failure_count == 0
+    await wait_until(lambda: manager._conn_id == 2, timeout=3.0)
+    assert 1 in manager._retiring
+    assert not factory.conns[0].close_called
+
+    # 结束第一条业务: 仍有在途业务, 隧道保留
+    sr1.feed_eof()
+    cr1.feed_eof()
+    await asyncio.sleep(0.15)
+    assert not factory.conns[0].close_called
+    assert 1 in manager._retiring
+
+    # 最后一条业务结束 → 立即主动关闭
+    sr2.feed_eof()
+    cr2.feed_eof()
+    await wait_until(lambda: factory.conns[0].close_called, timeout=2.0)
+    assert 1 not in manager._retiring
     run_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run_task
+
+
+@pytest.mark.asyncio
+async def test_retire_pool_evicts_oldest_when_full():
+    """退役池满 (max_tunnels-1) 时, 降级会踢除最老的退役隧道腾位."""
+    factory = ConnFactory(["ok"])
+    manager = make_manager(factory)
+    try:
+        # 直接填充退役池至容量上限 (max_tunnels - 1 = 4)
+        for cid in range(1, 5):
+            manager._retire(object(), cid)
+        assert set(manager._retiring) == {1, 2, 3, 4}
+        # 第 5 个进入时, 最老的 #1 被踢除
+        manager._retire(object(), 5)
+        assert set(manager._retiring) == {2, 3, 4, 5}
+    finally:
+        for cid in list(manager._retiring):
+            manager._close_retiring(cid, "测试清理")
+        manager.request_stop()
 
 
 @pytest.mark.asyncio
@@ -261,14 +308,17 @@ async def test_late_probe_failure_is_ignored():
 
 @pytest.mark.asyncio
 async def test_business_timeout_triggers_probe():
-    factory = ConnFactory(["ok"])
+    factory = ConnFactory(["ok", "ok"])
     manager = make_manager(factory)
     run_task = asyncio.create_task(manager.run())
     await wait_until(lambda: manager.state == "NORMAL")
     factory.conns[0].mode = "hang"
     manager.note_business_timeout(manager._conn_id)
     assert manager._pending_probe is not None
-    await wait_until(lambda: manager.state == "SUSPECT")
+    # 提前触发的探测失败一次 → 切换到新隧道
+    await wait_until(lambda: factory.calls >= 2, timeout=3.0)
+    await wait_until(lambda: manager.state == "NORMAL", timeout=3.0)
+    assert manager._conn_id == 2
     run_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run_task

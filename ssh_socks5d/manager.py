@@ -1,8 +1,10 @@
-"""连接管理器：独占隧道连接（SSH / HTTP-OBFS）的建立与关闭。
+"""连接管理器：主隧道与退役隧道池的建立、切换与关闭。
 
-所有重建信号汇聚到同一个控制循环；每次登录成功后为当前连接分配
-递增编号，业务请求与探测凭编号识别过期事件。业务和探测都通过当前
-连接的 open_connection() 打开独立 direct-tcpip 通道，互不影响。
+主隧道承接全部新请求，例行探测失败一次即降级进入退役池并立即并行
+构建新隧道（make-before-break）；退役隧道继续服务在途业务，由独立
+检查循环以固定间隔探测，连续三次失败才真正关闭。每次登录成功后为
+当前连接分配递增编号，业务请求与探测凭编号识别过期事件。业务和
+探测都通过当前连接的 open_connection() 打开独立通道，互不影响。
 """
 
 from __future__ import annotations
@@ -24,7 +26,6 @@ logger = logging.getLogger("ssh_socks5d.manager")
 
 # 状态机
 NORMAL = "NORMAL"
-SUSPECT = "SUSPECT"
 DEGRADED = "DEGRADED"
 REBUILDING = "REBUILDING"
 STOPPED = "STOPPED"
@@ -66,14 +67,16 @@ class Timings:
     connect_timeout: float = 15.0    # 业务建连
     probe_timeout: float = 6.0       # 探测建连
     probe_interval: float = 30.0     # 距最近一次通道成功后发起探测
-    recheck_step: float = 12.0       # 可疑状态下复查间隔
-    rebuild_threshold: int = 3       # 连续探测失败次数
+    recheck_step: float = 12.0       # 降级状态下复查间隔
     close_grace: float = 3.0         # 正常关闭旧连接的等待上限
     queue_capacity: int = 128
     queue_wait: float = 25.0         # 自收到完整 CONNECT 起的排队上限
     login_backoffs: tuple = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
     stable_reset: float = 60.0       # 稳定运行后重置登录退避
-    rebuild_intervals: tuple = (60.0, 120.0, 240.0, 300.0)
+    max_tunnels: int = 5             # 并发隧道上限（1 主 + 退役池）
+    retire_failure_threshold: int = 3  # 退役隧道连续检查失败次数阈值
+    retire_check_interval: float = 12.0  # 退役隧道检查间隔
+    switch_min_interval: float = 30.0  # 两次切换之间的最小间隔（防持续故障时翻滚）
 
 
 @dataclass
@@ -82,6 +85,16 @@ class QueueEntry:
     reader: asyncio.StreamReader
     event: asyncio.Event = field(default_factory=asyncio.Event)
     gone: bool = False  # 客户端提前离开或违规发送数据
+
+
+@dataclass
+class RetiringConn:
+    """降级后的旧隧道: 保留在途业务, 由检查循环判定最终关闭."""
+
+    conn: object
+    conn_id: int
+    fails: int = 0
+    task: asyncio.Task | None = None
 
 
 class ConnectionManager:
@@ -111,15 +124,16 @@ class ConnectionManager:
         self._conn = None
         self._conn_id = 0
         self._conn_seq = 0
+        self._retiring: dict[int, RetiringConn] = {}
+        self._active_relays: dict[int, int] = {}  # conn_id -> 在途业务会话数
         self._last_success = clock()
         self._failure_count = 0
-        self._suspect_base: float | None = None
         self._pending_probe: asyncio.Task | None = None
         self._probe_index = 0
         self._probe_success_logged = 0  # 每条连接只详录前几次成功探测
-        self._consec_unrecovered = 0   # 连续未恢复的重建次数，决定降级退避
         self._rebuild_total = 0
-        self._last_rebuild_start = clock()
+        # 上次切换时刻，用于最小间隔节流；初始回退一个间隔，首次切换不被拦
+        self._last_switch = clock() - self._t.switch_min_interval
         self._login_success_at: float | None = None
         self._login_backoff_index = 0
 
@@ -132,7 +146,6 @@ class ConnectionManager:
 
         self._stop_event = asyncio.Event()
         self._sched_event = asyncio.Event()    # 探测调度与状态变化唤醒
-        self._rebuild_event = asyncio.Event()  # 重建请求
         self._stopped = False
         self._fatal: FatalError | None = None
 
@@ -157,17 +170,17 @@ class ConnectionManager:
         self._state = STOPPED
         self._stop_event.set()
         self._sched_event.set()
-        self._rebuild_event.set()
         for entry in list(self._queue):
             entry.event.set()
         self._queue.clear()
+        for cid in list(self._retiring):
+            self._close_retiring(cid, "服务停止，关闭")
         for task in self._collect_tasks():
             task.cancel()
 
     async def run(self) -> None:
         """初始登录并验证，常驻直至停止或发生致命错误。"""
         self._spawn(self._probe_loop())
-        self._spawn(self._rebuild_loop())
         try:
             conn = await self._login()
             conn_id = self._adopt(conn)
@@ -235,7 +248,7 @@ class ConnectionManager:
     def _can_allocate(self) -> bool:
         return (
             not self._stopped
-            and self._state in (NORMAL, SUSPECT, DEGRADED)
+            and self._state in (NORMAL, DEGRADED)
             and self._conn is not None
         )
 
@@ -272,8 +285,6 @@ class ConnectionManager:
             logger.info("通道打开成功，恢复 NORMAL (conn #%d)", conn_id)
             self._state = NORMAL
             self._failure_count = 0
-            self._suspect_base = None
-            self._consec_unrecovered = 0
         self._sched_event.set()
 
     def note_business_timeout(self, conn_id: int) -> None:
@@ -293,7 +304,8 @@ class ConnectionManager:
         chan_reader: asyncio.StreamReader,
         chan_writer: asyncio.StreamWriter,
     ) -> asyncio.Task:
-        """登记并启动一条双向转发会话，供重建时统一取消。"""
+        """登记并启动一条双向转发会话，供重建时统一取消与退役关闭判定。"""
+        self._active_relays[conn_id] = self._active_relays.get(conn_id, 0) + 1
         task = asyncio.ensure_future(
             self._relay_entry(conn_id, socks_reader, socks_writer,
                               chan_reader, chan_writer)
@@ -309,6 +321,20 @@ class ConnectionManager:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.info("conn #%d 会话结束: %s", conn_id, type(exc).__name__)
+        finally:
+            self._note_relay_done(conn_id)
+
+    def _note_relay_done(self, conn_id: int) -> None:
+        """在途业务结束：退役隧道若无业务存活则立即主动关闭。"""
+        count = self._active_relays.get(conn_id)
+        if count is None:
+            return  # 计数已被 _close_retiring 清除，无需处理
+        if count > 1:
+            self._active_relays[conn_id] = count - 1
+            return
+        self._active_relays.pop(conn_id, None)
+        if conn_id in self._retiring:
+            self._close_retiring(conn_id, "在途业务结束，关闭")
 
     # ---------- SOCKS5 会话 ----------
 
@@ -405,6 +431,8 @@ class ConnectionManager:
         self, target: ProbeTarget, index: int, started: float
     ) -> None:
         conn, conn_id = self._conn, self._conn_id
+        if conn is None:
+            return  # 切换窗口期：主隧道已让位，本次探测作废
         ok = False
         failure = "timeout"
         try:
@@ -447,16 +475,11 @@ class ConnectionManager:
                 logger.debug("探测 target[%d] 成功，耗时 %.2fs", index, elapsed)
             self.note_channel_success(conn_id)
             return
-        self._failure_count += 1
         logger.info(
-            "探测 target[%d] 失败 (%s，%.2fs)，连续失败 %d",
-            index, failure, elapsed, self._failure_count,
+            "探测 target[%d] 失败 (%s，%.2fs)，降级主隧道并构建新隧道",
+            index, failure, elapsed,
         )
-        if self._state == NORMAL:
-            self._state = SUSPECT
-            self._suspect_base = started  # 以第一次探测开始为基准
-            logger.info("进入 SUSPECT，继续转发业务")
-        self._maybe_request_rebuild()
+        self._demote_and_build("主隧道探测失败")
 
     async def _probe_loop(self) -> None:
         """按单调时钟安排探测；休眠唤醒后只补做一次到期探测。"""
@@ -466,13 +489,14 @@ class ConnectionManager:
                 self._sched_event.clear()
                 continue
             if self._pending_probe is not None and not self._pending_probe.done():
-                await self._pending_probe
+                try:
+                    await self._pending_probe
+                except asyncio.CancelledError:
+                    if self._stopped:
+                        raise
                 continue
             now = self._clock()
-            if self._state == SUSPECT and self._suspect_base is not None:
-                next_t = self._suspect_base + self._t.recheck_step * self._failure_count
-            else:  # NORMAL 或 DEGRADED
-                next_t = self._last_success + self._t.probe_interval
+            next_t = self._last_success + self._t.probe_interval
             delay = next_t - now
             if delay > 0:
                 await self._sleep_sched(delay)
@@ -486,92 +510,139 @@ class ConnectionManager:
             pass
         self._sched_event.clear()
 
-    def _maybe_request_rebuild(self) -> None:
-        """连续三次探测失败且期间没有新通道成功则重建。"""
+    # ---------- make-before-break 切换 ----------
+
+    def _demote_and_build(self, reason: str) -> None:
+        """主隧道一次探测失败：降级进退役池并立即并行构建新隧道。
+
+        旧隧道不关闭，在途业务继续转发；由退役检查循环决定其最终关闭。
+        持续故障时以 switch_min_interval 节流，避免隧道无限翻滚。
+        """
         if self._stopped or self._state == REBUILDING:
-            return
-        if self._failure_count < self._t.rebuild_threshold:
             return
         now = self._clock()
-        intervals = self._t.rebuild_intervals
-        min_interval = intervals[min(self._consec_unrecovered, len(intervals) - 1)]
-        if now - self._last_rebuild_start < min_interval:
-            logger.info("达到失败阈值，距上次重建不足 %.0fs，继续探测", min_interval)
+        if now - self._last_switch < self._t.switch_min_interval:
+            logger.info("距上次切换不足 %.0fs，保持当前主隧道", self._t.switch_min_interval)
             return
-        self._request_rebuild("连续探测失败")
-
-    def _request_rebuild(self, reason: str) -> None:
-        if self._stopped or self._state == REBUILDING:
-            return
-        logger.info("请求重建: %s", reason)
-        self._rebuild_event.set()
-
-    # ---------- 重建 ----------
-
-    async def _rebuild_loop(self) -> None:
-        """所有重建信号交给同一个控制循环，禁止并行登录。"""
-        while not self._stopped:
-            await self._rebuild_event.wait()
-            if self._stopped:
-                return
-            self._rebuild_event.clear()
-            try:
-                await self._do_rebuild()
-            except FatalError as exc:
-                self._fatal = exc
-                self._stopped = True
-                self._stop_event.set()
-                return
-            except StopRequested:
-                return
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.error("重建流程异常: %s", type(exc).__name__)
-                self._request_rebuild("重建流程异常")
-
-    async def _do_rebuild(self) -> None:
-        self._rebuild_total += 1
-        self._consec_unrecovered += 1
-        self._last_rebuild_start = self._clock()
-        logger.info("开始第 %d 次重建", self._rebuild_total)
-
-        # 1. 停止分配：标记当前连接失效，取消旧探测和转发任务。
+        self._last_switch = now
         old_conn, old_id = self._conn, self._conn_id
         self._state = REBUILDING
         self._conn = None
         self._conn_id = 0
         self._cancel_probe()
-        self._cancel_sessions()
         self._sched_event.set()
-
-        # 2. 关闭旧连接：超过宽限期则强制关闭。
         if old_conn is not None:
-            old_conn.close()
-            try:
-                await asyncio.wait_for(old_conn.wait_closed(), self._t.close_grace)
-            except asyncio.TimeoutError:
-                logger.warning("旧连接关闭超过 %.0fs，强制中止", self._t.close_grace)
-                old_conn.abort()
-                try:
-                    await old_conn.wait_closed()
-                except Exception:  # noqa: BLE001
-                    logger.warning("无法确认旧连接已关闭")
-            logger.info("旧连接已关闭 (conn #%d)", old_id)
+            self._retire(old_conn, old_id)
+        self._rebuild_total += 1
+        logger.info(
+            "开始第 %d 次切换 (%s)，新请求排队",
+            self._rebuild_total, reason,
+        )
+        self._spawn(self._build_tunnel())
 
-        # 3. 重新登录（含网络退避）。
-        conn = await self._login()
+    def _on_primary_lost(self, conn_id: int) -> None:
+        """主隧道意外断开：旧隧道无法保留，直接构建新隧道（不受节流限制）。"""
+        if self._stopped or self._state == REBUILDING:
+            return
+        self._last_switch = self._clock()
+        self._state = REBUILDING
+        self._conn = None
+        self._conn_id = 0
+        self._cancel_probe()
+        self._sched_event.set()
+        self._rebuild_total += 1
+        logger.info("开始第 %d 次切换 (连接断开)，新请求排队", self._rebuild_total)
+        self._spawn(self._build_tunnel())
+
+    async def _build_tunnel(self) -> None:
+        """登录新隧道并验证，随后按到达顺序放行排队请求。"""
+        try:
+            conn = await self._login()
+        except StopRequested:
+            return
+        except FatalError as exc:
+            self._fatal = exc
+            self._stopped = True
+            self._stop_event.set()
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error("构建新隧道异常: %s", type(exc).__name__)
+            return
+        if self._stopped:
+            return
         conn_id = self._adopt(conn)
-
-        # 4. 验证：先在新连接上探测一次。
         ready = await self._verify_probe(conn, conn_id)
         if self._stopped:
             return
         self._enter_ready(ready)
-        # 5. 按到达顺序放行队列。
         self._release_queue()
         self._sched_event.set()
-        logger.info("重建完成，状态 %s", self._state)
+        logger.info("新隧道 #%d 就绪，状态 %s", conn_id, self._state)
+
+    # ---------- 退役隧道池 ----------
+
+    def _retire(self, conn, conn_id: int) -> None:
+        """把降级的主隧道放入退役池；池满时先踢最老的隧道腾位。"""
+        self._prune_retiring()
+        while len(self._retiring) >= self._t.max_tunnels - 1:
+            oldest = next(iter(self._retiring))
+            self._close_retiring(oldest, "退役池已满，关闭最老隧道")
+        entry = RetiringConn(conn=conn, conn_id=conn_id)
+        self._retiring[conn_id] = entry
+        entry.task = self._spawn(self._retire_watchdog(entry))
+        logger.info("conn #%d 降级进入退役池 (retired=%d)", conn_id, len(self._retiring))
+
+    def _prune_retiring(self) -> None:
+        """清理已达到失败阈值的退役隧道，为新的退役腾位。"""
+        for cid in [
+            cid
+            for cid, entry in self._retiring.items()
+            if entry.fails >= self._t.retire_failure_threshold
+        ]:
+            self._close_retiring(cid, "连续探测失败，关闭")
+
+    def _close_retiring(self, conn_id: int, reason: str) -> None:
+        entry = self._retiring.pop(conn_id, None)
+        if entry is None:
+            return
+        if entry.task is not None and not entry.task.done():
+            entry.task.cancel()
+        self._active_relays.pop(conn_id, None)
+        try:
+            entry.conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.info("conn #%d %s", conn_id, reason)
+
+    async def _retire_watchdog(self, entry: RetiringConn) -> None:
+        """定期检查退役隧道，连续三次失败才真正关闭。"""
+        try:
+            while not self._stopped and entry.conn_id in self._retiring:
+                await self._sleep_stop(self._t.retire_check_interval)
+                if self._stopped or entry.conn_id not in self._retiring:
+                    return
+                target = self._probes[self._probe_index % len(self._probes)]
+                try:
+                    await self._probe_once(entry.conn, target)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    entry.fails += 1
+                    logger.info(
+                        "conn #%d 探测失败 (%d/%d): %s",
+                        entry.conn_id, entry.fails,
+                        self._t.retire_failure_threshold, type(exc).__name__,
+                    )
+                    if entry.fails >= self._t.retire_failure_threshold:
+                        self._close_retiring(entry.conn_id, "连续探测失败，关闭")
+                        return
+                    continue
+                entry.fails = 0
+                logger.debug("conn #%d 探测正常", entry.conn_id)
+        except asyncio.CancelledError:
+            raise
 
     async def _login(self):
         """复用启动时准备的凭据登录；网络故障按退避序列重试。"""
@@ -660,7 +731,7 @@ class ConnectionManager:
         return self._conn_id
 
     async def _watch_disconnect(self, conn, conn_id: int) -> None:
-        """conn.wait_closed() 确认意外断开后立即进入恢复流程。"""
+        """conn.wait_closed() 确认意外断开：主隧道触发切换，退役隧道直接清理。"""
         try:
             await conn.wait_closed()
         except asyncio.CancelledError:
@@ -669,9 +740,11 @@ class ConnectionManager:
             pass
         if self._stopped:
             return
-        if conn_id == self._conn_id and self._state != REBUILDING:
+        if conn_id == self._conn_id:
             logger.warning("%s 连接意外断开 (conn #%d)", self._proto, conn_id)
-            self._rebuild_event.set()
+            self._on_primary_lost(conn_id)
+        elif conn_id in self._retiring:
+            self._close_retiring(conn_id, "已断开，关闭")
 
     async def _verify_probe(self, conn, conn_id: int) -> bool:
         index = self._probe_index % len(self._probes)
@@ -700,14 +773,11 @@ class ConnectionManager:
         if ready:
             self._state = NORMAL
             self._failure_count = 0
-            self._suspect_base = None
-            self._consec_unrecovered = 0
             self._last_success = self._clock()
         else:
-            # 登录成功但验证探测失败：降级，允许真实请求，每 30 秒继续探测。
+            # 登录成功但验证探测失败：降级，允许真实请求，例行探测继续。
             self._state = DEGRADED
             self._failure_count = 1
-            self._suspect_base = None
         self._sched_event.set()
 
     def _release_queue(self) -> None:
@@ -729,7 +799,13 @@ class ConnectionManager:
     # ---------- 任务与清理 ----------
 
     def _cancel_probe(self) -> None:
-        if self._pending_probe is not None and not self._pending_probe.done():
+        # 降级由探测任务自身触发, 不能取消自己, 否则 await 它的探测循环会被连带取消。
+        task = asyncio.current_task()
+        if (
+            self._pending_probe is not None
+            and not self._pending_probe.done()
+            and self._pending_probe is not task
+        ):
             self._pending_probe.cancel()
         self._pending_probe = None
 
@@ -763,15 +839,16 @@ class ConnectionManager:
         self._state = STOPPED
         self._stop_event.set()
         self._sched_event.set()
-        self._rebuild_event.set()
         for entry in list(self._queue):
             entry.event.set()
         self._queue.clear()
+        for cid in list(self._retiring):
+            self._close_retiring(cid, "服务停止，关闭")
         for task in self._collect_tasks():
             task.cancel()
         if self._conn is not None:
             self._conn.close()
         logger.info(
-            "退出完成：重建 %d 次，排队超时 %d 次",
+            "退出完成：切换 %d 次，排队超时 %d 次",
             self._rebuild_total, self._queue_timeouts,
         )

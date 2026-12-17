@@ -30,13 +30,13 @@ E2E_TIMINGS = Timings(
     probe_timeout=0.15,
     probe_interval=0.2,
     recheck_step=0.06,
-    rebuild_threshold=3,
     close_grace=0.2,
     queue_capacity=8,
     queue_wait=3.0,
     login_backoffs=(0.05,),
     stable_reset=60.0,
-    rebuild_intervals=(0.1,),
+    retire_failure_threshold=3,
+    retire_check_interval=0.05,
 )
 
 
@@ -177,9 +177,9 @@ async def test_stuck_channels_trigger_rebuild(echo_server):
     try:
         await wait_until(lambda: dep.manager.state == "NORMAL")
         old_conn_id = dep.manager._conn_id
-        # 服务器拒绝所有新通道 → 探测三连败 → 重建
+        # 服务器拒绝所有新通道 → 探测一次失败即切换（持续故障由节流控制）
         echo_server.control.allow_channels = False
-        await wait_until(lambda: dep.manager._conn_id == old_conn_id + 1)
+        await wait_until(lambda: dep.manager._conn_id >= old_conn_id + 1)
         # 新连接的验证探测同样被拒 → 降级
         await wait_until(lambda: dep.manager.state == "DEGRADED")
         assert dep.manager._rebuild_total >= 1
