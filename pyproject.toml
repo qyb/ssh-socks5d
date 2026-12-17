@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ssh-socks5d"
+version = "0.1.0"
+description = "通过一条可自愈的 SSH 连接提供本地 SOCKS5 代理"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["asyncssh>=2.14"]
+
+[project.scripts]
+ssh-socks5d = "ssh_socks5d.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ssh_socks5d*"]
