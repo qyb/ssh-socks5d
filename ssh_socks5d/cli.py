@@ -61,7 +61,7 @@ def parse_probe(value: str) -> ProbeTarget:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ssh-socks5d",
-        description="通过一条可自愈的 SSH 连接提供本地 SOCKS5 代理",
+        description="通过一条可自愈的隧道连接（SSH / HTTP-OBFS）提供本地 SOCKS5 代理",
     )
     parser.add_argument(
         "alias",
@@ -225,7 +225,7 @@ async def amain(args) -> int:
     except KeyboardInterrupt:
         manager.request_stop()
     except asyncssh.Error as exc:
-        logger.error("SSH 错误，退出: %s", exc)
+        logger.error("隧道错误，退出: %s", exc)
         return 3
     finally:
         if server is not None:

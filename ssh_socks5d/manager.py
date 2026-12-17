@@ -1,4 +1,4 @@
-"""连接管理器：独占 SSH 连接的建立与关闭。
+"""连接管理器：独占隧道连接（SSH / HTTP-OBFS）的建立与关闭。
 
 所有重建信号汇聚到同一个控制循环；每次登录成功后为当前连接分配
 递增编号，业务请求与探测凭编号识别过期事件。业务和探测都通过当前
@@ -97,6 +97,9 @@ class ConnectionManager:
         connect_factory=None,
     ) -> None:
         self._settings = settings
+        self._proto = (
+            "HTTP-OBFS" if isinstance(settings, obfs_proto.ObfsClientConfig) else "SSH"
+        )
         self._auth = auth_options
         assert probes, "至少需要一个探测目标"
         self._probes = probes
@@ -650,7 +653,7 @@ class ConnectionManager:
         self._conn_id = self._conn_seq
         self._conn = conn
         self._probe_success_logged = 0
-        logger.info("SSH 连接已建立 (conn #%d)", self._conn_id)
+        logger.info("%s 连接已建立 (conn #%d)", self._proto, self._conn_id)
         watcher = asyncio.ensure_future(self._watch_disconnect(conn, self._conn_id))
         self._watchers.add(watcher)
         watcher.add_done_callback(self._watchers.discard)
@@ -667,7 +670,7 @@ class ConnectionManager:
         if self._stopped:
             return
         if conn_id == self._conn_id and self._state != REBUILDING:
-            logger.warning("SSH 连接意外断开 (conn #%d)", conn_id)
+            logger.warning("%s 连接意外断开 (conn #%d)", self._proto, conn_id)
             self._rebuild_event.set()
 
     async def _verify_probe(self, conn, conn_id: int) -> bool:
@@ -755,7 +758,7 @@ class ConnectionManager:
         return task
 
     def _shutdown(self) -> None:
-        """主动退出：取消全部任务，关闭业务通道与 SSH 连接。"""
+        """主动退出：取消全部任务，关闭业务通道与隧道连接。"""
         self._stopped = True
         self._state = STOPPED
         self._stop_event.set()
