@@ -193,3 +193,37 @@ async def test_server_upstream_decoy_and_outbound_relay_and_deny_private(tmp_pat
         decoy_srv.close()
         echo_srv.close()
         await asyncio.gather(decoy_srv.wait_closed(), echo_srv.wait_closed())
+
+
+@pytest.mark.asyncio
+async def test_server_stop_returns_with_active_tunnel_session():
+    """有活跃隧道会话时 Ctrl-C 路径 (stop) 必须及时返回, 不得挂死."""
+    psk = bytes(range(32))
+    cfg = obfs_server.ServerConfig(
+        listen_host="127.0.0.1",
+        listen_port=0,
+        psk=psk,
+        ws_path="/ws",
+    )
+    srv = obfs_server.ObfsServer(cfg)
+    await srv.start()
+    try:
+        token, client_nonce = obfs_proto.make_auth_token(psk, "/ws")
+        req, _ = obfs_proto.build_ws_upgrade_request("srv.test", "/ws", "_session", token)
+        r, w = await asyncio.open_connection("127.0.0.1", srv.port)
+        w.write(req)
+        await w.drain()
+        st_ok, _, _ = await obfs_proto.read_http_response_head(r)
+        assert st_ok == 101
+        ws = obfs_proto.WebSocketTransport(r, w, is_client=True)
+        cli_mux = await mux.client_handshake_mux(ws, psk, client_nonce, ping_interval=0.0)
+        cli_mux.start()
+        await asyncio.sleep(0.05)  # 服务端登记隧道会话
+
+        srv.request_stop()
+        await asyncio.wait_for(srv.stop(), timeout=2.0)
+
+        cli_mux.close()
+        await cli_mux.wait_closed()
+    finally:
+        await asyncio.wait_for(srv.stop(), timeout=2.0)

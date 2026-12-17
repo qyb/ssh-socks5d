@@ -150,14 +150,18 @@ class ObfsServer:
         self._stop_event.set()
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
             self._server = None
+        # 先中止会话与连接处理, 再等待监听器收尾。Python 3.12 起
+        # wait_closed() 会等待所有现有连接结束, 若先 await 它, 挂在
+        # 隧道会话上的连接永不结束, Ctrl-C 将无法退出。
         for sess in list(self._sessions):
             sess.abort()
         for task in list(self._conn_tasks):
             task.cancel()
         if self._conn_tasks:
             await asyncio.gather(*self._conn_tasks, return_exceptions=True)
+        if self._server is not None:
+            await self._server.wait_closed()
 
     def _accept_conn(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
