@@ -7,9 +7,11 @@
 import asyncio
 
 import asyncssh
+import logging as logging_mod
 import pytest
 
 from ssh_socks5d.manager import (
+    logger,
     ConnectionManager,
     ProbeTarget,
     Timings,
@@ -402,3 +404,35 @@ async def test_open_channel_timeout_maps_to_reply():
     run_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run_task
+
+@pytest.mark.asyncio
+async def test_probe_success_logged_only_first_three():
+    import logging as logging_mod
+
+    manager = make_manager(ConnFactory(["ok"]))  # 不启动 run，避免后台探测竞态
+    manager._state = "NORMAL"
+    manager._conn_id = manager._conn_seq = 1
+    manager._last_success = manager._clock()
+    records = []
+    handler = logging_mod.Handler()
+    handler.emit = lambda record: records.append(record)
+    probe_logger = logging_mod.getLogger("ssh_socks5d.manager")
+    probe_logger.addHandler(handler)
+    probe_logger.setLevel(logging_mod.DEBUG)
+    try:
+        for _ in range(5):
+            manager._on_probe_result(1, 0, True, "", manager._clock(), 0.05)
+            await asyncio.sleep(0)
+        cycle = [r for r in records
+                 if "验证" not in r.getMessage()
+                 and r.getMessage().startswith("探测")]
+        infos = [r for r in cycle if r.levelno == logging_mod.INFO]
+        debugs = [r for r in cycle if r.levelno == logging_mod.DEBUG]
+        assert len(infos) == 3
+        assert len(debugs) == 2
+        # 新连接建立后重新详录
+        manager._adopt(object())
+        assert manager._probe_success_logged == 0
+    finally:
+        probe_logger.removeHandler(handler)
+        probe_logger.setLevel(logging_mod.NOTSET)

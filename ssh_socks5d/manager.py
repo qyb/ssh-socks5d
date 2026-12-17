@@ -112,6 +112,7 @@ class ConnectionManager:
         self._suspect_base: float | None = None
         self._pending_probe: asyncio.Task | None = None
         self._probe_index = 0
+        self._probe_success_logged = 0  # 每条连接只详录前几次成功探测
         self._consec_unrecovered = 0   # 连续未恢复的重建次数，决定降级退避
         self._rebuild_total = 0
         self._last_rebuild_start = clock()
@@ -412,7 +413,11 @@ class ConnectionManager:
             logger.info("忽略在最近成功之前发起的探测失败")
             return
         if ok:
-            logger.info("探测 target[%d] 成功，耗时 %.2fs", index, elapsed)
+            if self._probe_success_logged < 3:
+                self._probe_success_logged += 1
+                logger.info("探测 target[%d] 成功，耗时 %.2fs", index, elapsed)
+            else:
+                logger.debug("探测 target[%d] 成功，耗时 %.2fs", index, elapsed)
             self.note_channel_success(conn_id)
             return
         self._failure_count += 1
@@ -609,6 +614,7 @@ class ConnectionManager:
         self._conn_seq += 1
         self._conn_id = self._conn_seq
         self._conn = conn
+        self._probe_success_logged = 0
         logger.info("SSH 连接已建立 (conn #%d)", self._conn_id)
         watcher = asyncio.ensure_future(self._watch_disconnect(conn, self._conn_id))
         self._watchers.add(watcher)
